@@ -47,6 +47,14 @@ SLICE_MAX_HOLD = 3
 
 MAX_SLIPPAGE_BPS = 200
 
+# Order handling: never send a second order of a kind that is still
+# pending, and after a rejection wait this many bars before retrying
+# the same kind. A sell can be rejected when its value slips under
+# the $100 minimum notional; retrying it every bar only piles up
+# rejected orders without changing the outcome, while a short
+# cooldown still catches the price recovering above the minimum.
+REJECT_COOLDOWN_BARS = 3
+
 
 def _ret_bps(closes, back):
     if len(closes) <= back:
@@ -65,6 +73,7 @@ class Bot:
         self.slice_since = -10 ** 9
         self.slice_last_exit = -10 ** 9
         self.pending = {}
+        self.retry_after = {}
         self.next_id = 1
 
     def _new_id(self):
@@ -79,6 +88,7 @@ class Bot:
                 continue
             kind = self.pending.pop(cid)
             if fill.get("status") != "filled":
+                self.retry_after[kind] = seq + REJECT_COOLDOWN_BARS
                 continue
             qty = int(fill["qty"])
             if kind == "buy_core":
@@ -95,6 +105,11 @@ class Bot:
                 self.slice_qty = 0
                 self.slice_cost = 0
                 self.slice_last_exit = seq
+
+    def _ready(self, kind, seq):
+        """True when no order of this kind is pending or cooling down."""
+        return (kind not in self.pending.values()
+                and seq >= self.retry_after.get(kind, -10 ** 9))
 
     def _buy(self, orders, kind, notional):
         cid = self._new_id()
@@ -132,9 +147,9 @@ class Bot:
         core_bought = False
         if self.core_qty > 0:
             gain_bps = (close - self.core_ref) * 10000 // self.core_ref
-            if gain_bps >= CORE_TAKE_PROFIT_BPS:
+            if gain_bps >= CORE_TAKE_PROFIT_BPS and self._ready("sell_core", seq):
                 self._sell(orders, "sell_core", self.core_qty)
-        elif r5 is not None and r5 <= CORE_DIP_BPS:
+        elif r5 is not None and r5 <= CORE_DIP_BPS and self._ready("buy_core", seq):
             notional = state.cash - RESERVE
             if notional >= MIN_BUY:
                 self.core_ref = close
@@ -144,11 +159,13 @@ class Bot:
         if self.slice_qty > 0:
             cost_px = self.slice_cost * 10_000_000 // self.slice_qty
             gain_bps = (close - cost_px) * 10000 // cost_px
-            if (gain_bps >= SLICE_TAKE_PROFIT_BPS
+            if ((gain_bps >= SLICE_TAKE_PROFIT_BPS
                     or gain_bps <= -SLICE_STOP_BPS
-                    or seq - self.slice_since >= SLICE_MAX_HOLD):
+                    or seq - self.slice_since >= SLICE_MAX_HOLD)
+                    and self._ready("sell_slice", seq)):
                 self._sell(orders, "sell_slice", self.slice_qty)
         elif (not core_bought
+              and self._ready("buy_slice", seq)
               and state.cash >= SLICE_SIZE
               and r3 is not None and r3 >= 0
               and seq - self.slice_last_exit >= SLICE_IDLE_BARS):
